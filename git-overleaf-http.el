@@ -104,15 +104,15 @@ If REFRESH is non-nil, bypass the cached token and fetch a fresh one."
         "returned error: 403"
         (git-overleaf--command-result-output result))))
 
-(defun git-overleaf--curl-timeout-args ()
-  "Return timeout arguments shared by Overleaf curl commands."
-  (append
-   (when git-overleaf--curl-connect-timeout
-     (list "--connect-timeout"
-           (number-to-string git-overleaf--curl-connect-timeout)))
-   (when git-overleaf--curl-max-time
-     (list "--max-time"
-           (number-to-string git-overleaf--curl-max-time)))))
+(defun git-overleaf--curl-timeout-args (&optional max-time)
+  "Return common curl timeout arguments with optional MAX-TIME override."
+  (let ((limit (or max-time git-overleaf--curl-max-time)))
+    (append
+     (when git-overleaf--curl-connect-timeout
+       (list "--connect-timeout"
+             (number-to-string git-overleaf--curl-connect-timeout)))
+     (when limit
+       (list "--max-time" (number-to-string limit))))))
 
 (defun git-overleaf--curl-download-timeout-args ()
   "Return timeout arguments for project zip downloads."
@@ -130,11 +130,11 @@ If REFRESH is non-nil, bypass the cached token and fetch a fresh one."
            "--speed-time"
            (number-to-string git-overleaf--curl-download-speed-time)))))
 
-(defun git-overleaf--curl-base-args ()
-  "Return common arguments shared by Overleaf curl commands."
+(defun git-overleaf--curl-base-args (&optional max-time)
+  "Return common Overleaf curl arguments with optional MAX-TIME override."
   (append
    '("--fail" "--silent" "--show-error" "--location")
-   (git-overleaf--curl-timeout-args)))
+   (git-overleaf--curl-timeout-args max-time)))
 
 (defun git-overleaf--curl-download-base-args (&optional progress)
   "Return common arguments shared by Overleaf project zip downloads.
@@ -287,15 +287,14 @@ When PROGRESS is non-nil, ask curl to emit progress output."
     result))
 
 (defun git-overleaf--curl-download
-    (url output-file headers &optional progress-label)
-  "Download URL into OUTPUT-FILE with HEADERS using curl."
+    (url output-file headers &optional progress-label response-headers)
+  "Download URL into OUTPUT-FILE with HEADERS using curl.
+When RESPONSE-HEADERS is set, write the response headers to that file."
   (let ((program (git-overleaf--ensure-executable git-overleaf-curl-executable))
         (args
-         (git-overleaf--curl-download-args
-          url
-          output-file
-          headers
-          progress-label)))
+         (append (when response-headers (list "--dump-header" response-headers))
+                 (git-overleaf--curl-download-args
+                  url output-file headers progress-label))))
     (if progress-label
         (git-overleaf--curl-download-run-with-progress
          program
@@ -303,11 +302,11 @@ When PROGRESS is non-nil, ask curl to emit progress output."
          progress-label)
       (git-overleaf--run program args))))
 
-(defun git-overleaf--curl-request (method url headers &optional body)
-  "Run a curl request with METHOD to URL using HEADERS and optional BODY."
+(defun git-overleaf--curl-request (method url headers &optional body max-time)
+  "Run curl METHOD to URL with HEADERS, optional BODY and optional MAX-TIME."
   (let ((args
          (append
-          (git-overleaf--curl-base-args)
+          (git-overleaf--curl-base-args max-time)
           (list "-X" method)
           (apply
            #'append
@@ -382,6 +381,100 @@ The response body is discarded."
        :object-type 'plist
        :array-type 'list))))
 
+(defvar git-overleaf--capture-history-version nil
+  "Whether to capture the History version of the current ZIP download.")
+
+(defun git-overleaf--zip-history-version (file)
+  "Read the single History version from the final HTTP 200 response in FILE."
+  (with-temp-buffer
+    (insert-file-contents-literally file)
+    (let ((case-fold-search t)
+          (ok nil)
+          (in-headers nil)
+          (versions nil))
+      (dolist (line (split-string (buffer-string) "\r?\n"))
+        (cond
+         ((string-prefix-p "HTTP/" line t)
+          (setq ok (string-match-p "\\`HTTP/[0-9.]+[ \t]+200\\(?:[ \t]\\|\\'\\)" line)
+                in-headers t
+                versions nil))
+         ((string-empty-p line) (setq in-headers nil))
+         ((and in-headers (string-prefix-p "X-History-Version:" line t))
+          (push (when (string-match "\\`X-History-Version:[ \t]*\\([0-9]+\\)[ \t]*\\'" line)
+                  (string-to-number (match-string 1 line)))
+                versions))))
+      (and ok (= (length versions) 1) (car versions)))))
+
+(defun git-overleaf--history-json (project-id resource)
+  "Read PROJECT-ID's History RESOURCE as JSON."
+  (let* ((url (format "%s/project/%s/%s" (git-overleaf--url) project-id resource))
+         (headers (git-overleaf--format-curl-headers
+                   (git-overleaf--base-headers
+                    (git-overleaf--project-page-url project-id)
+                    '(("Cache-Control" . "no-cache")
+                      ("Accept" . "application/json")))))
+         ;; History is a shortcut.  Prefer the ZIP promptly on a slow read.
+         (json (git-overleaf--curl-request "GET" url headers nil 5)))
+    (json-parse-string json :object-type 'plist :array-type 'array)))
+
+(defun git-overleaf--latest-history-version (project-id)
+  "Read the latest project History version for PROJECT-ID, or nil if unknown."
+  (let ((updates (plist-get
+                  (git-overleaf--history-json project-id "updates?min_count=1")
+                  :updates)))
+    (when (and (vectorp updates) (not (seq-empty-p updates)))
+      (let ((versions (mapcar (lambda (update) (plist-get update :toV)) updates)))
+        (when (cl-every #'natnump versions)
+          (apply #'max versions))))))
+
+(defun git-overleaf--history-file-tree (project-id from to)
+  "Return PROJECT-ID's History file listing and changes between FROM and TO."
+  (let ((diff (plist-get
+               (git-overleaf--history-json
+                project-id (format "filetree/diff?from=%d&to=%d" from to))
+               :diff)))
+    (unless (vectorp diff)
+      (error "Missing Overleaf History file listing"))
+    diff))
+
+(defun git-overleaf--history-text-at-version (project-id path version &optional binary-ok)
+  "Read PROJECT-ID's text at PATH in History VERSION.
+Return :binary for a binary response when BINARY-OK is non-nil."
+  (let* ((response
+          (git-overleaf--history-json
+           project-id
+           (format "diff?pathname=%s&from=%d&to=%d"
+                   (url-hexify-string path) version version)))
+         (diff (plist-get response :diff)))
+    (cond
+     ((and binary-ok (equal diff '(:binary t))) :binary)
+     ((and (not (plist-get response :binary))
+           (vectorp diff) (not (seq-empty-p diff))
+           (seq-every-p (lambda (part)
+                          (and (equal (car-safe part) :u)
+                               (stringp (cadr part))
+                               (null (cddr part))))
+                        diff))
+      (mapconcat (lambda (part) (plist-get part :u)) diff ""))
+     (t (error "Unsupported Overleaf History file contents")))))
+
+(defun git-overleaf--download-history-blob (repo project-id descriptor file)
+  "Download and verify the Overleaf binary blob in DESCRIPTOR into FILE."
+  (let ((hash (plist-get descriptor :hash))
+        (size (plist-get descriptor :byteLength)))
+    (unless (and (stringp hash) (string-match-p "\\`[0-9a-f]\\{40\\}\\'" hash)
+                 (natnump size) (not (plist-member descriptor :stringLength)))
+      (error "Missing binary History content identifier"))
+    (git-overleaf--curl-download
+     (format "%s/project/%s/blob/%s" (git-overleaf--url) project-id hash)
+     file
+     (git-overleaf--format-curl-headers
+      (git-overleaf--base-headers (git-overleaf--project-page-url project-id)))
+     (format "History blob (%d bytes)" size))
+    (unless (and (= size (file-attribute-size (file-attributes file)))
+                 (equal hash (git-overleaf--git-output repo "hash-object" "--no-filters" file)))
+      (error "Binary file does not match its History blob"))))
+
 (defun git-overleaf--download-snapshot (project-id)
   "Download PROJECT-ID as a temporary snapshot."
   (let* ((zipfile (make-temp-file "git-overleaf." nil ".zip"))
@@ -394,24 +487,31 @@ The response body is discarded."
           (format "%s/project/%s/download/zip"
                   (git-overleaf--url)
                   project-id)))
-    (let ((success nil))
+    (let ((success nil)
+          (header-file nil))
       (unwind-protect
           (prog1
               (progn
                 (git-overleaf--message "Downloading project %s..." project-id)
-                (git-overleaf--curl-download
-                 url
-                 zipfile
-                 headers
-                 (format "project %s" project-id))
+                (let ((label (format "project %s" project-id)))
+                  (if git-overleaf--capture-history-version
+                      (progn
+                        (setq header-file (make-temp-file "git-overleaf-headers."))
+                        (git-overleaf--curl-download url zipfile headers label header-file))
+                    (git-overleaf--curl-download url zipfile headers label)))
                 (git-overleaf--run
                  git-overleaf-unzip-executable
                  (list "-q" "-o" zipfile "-d" temp-dir))
                 (make-git-overleaf--snapshot
                  :temp-dir temp-dir
-                 :root (git-overleaf--normalize-extracted-root temp-dir)))
+                 :root (git-overleaf--normalize-extracted-root temp-dir)
+                 :download-size (file-attribute-size (file-attributes zipfile))
+                 :history-version
+                 (when header-file
+                   (git-overleaf--zip-history-version header-file))))
             (setq success t))
         (ignore-errors (delete-file zipfile))
+        (when header-file (ignore-errors (delete-file header-file)))
         (unless success
           (ignore-errors (delete-directory temp-dir t)))))))
 
@@ -615,7 +715,8 @@ The response body is discarded."
                    :null-object nil
                    :false-object nil))
          (name (plist-get message :name)))
-    (push message (git-overleaf--socketio-client-events client))
+    (when (member name '("joinProjectResponse" "otUpdateApplied" "otUpdateError"))
+      (push message (git-overleaf--socketio-client-events client)))
     (when (string= name "connectionRejected")
       (setf (git-overleaf--socketio-client-failure client)
             (format "Overleaf rejected websocket connection: %S"
@@ -736,22 +837,45 @@ are returned as nil."
              (git-overleaf--socketio-client-acks client)))
       ack)))
 
+(defvar git-overleaf--socketio-session nil
+  "Dynamically scoped list of project id, client and join event for a push.")
+
+(defun git-overleaf--with-socketio-session (project-id function)
+  "Run FUNCTION with one reusable Socket.IO session for PROJECT-ID."
+  (let ((git-overleaf--socketio-session (list project-id)))
+    (unwind-protect
+        (funcall function)
+      (when-let* ((client (cadr git-overleaf--socketio-session)))
+        (git-overleaf--socketio-close client)))))
+
 (defun git-overleaf--socketio-call (project-id function)
   "Call FUNCTION with a connected Socket.IO client for PROJECT-ID.
 FUNCTION receives the client and the initial `joinProjectResponse'
 event."
-  (let ((client nil)
-        (join-event nil))
+  (let* ((session (and (equal project-id (car git-overleaf--socketio-session))
+                       git-overleaf--socketio-session))
+         (client (cadr session))
+         (join-event (caddr session))
+         (completed nil))
     (unwind-protect
-        (progn
-          (setq client (git-overleaf--socketio-connect project-id))
-          (setq join-event
-                (git-overleaf--socketio-wait-event
-                 client
-                 "joinProjectResponse"))
-          (funcall function client join-event))
-      (when client
-        (git-overleaf--socketio-close client)))))
+        (prog1
+            (progn
+              (when (and client (git-overleaf--socketio-client-done client))
+                (git-overleaf--socketio-close client)
+                (setcdr session nil)
+                (setq client nil))
+              (unless client
+                (setq client (git-overleaf--socketio-connect project-id)
+                      join-event (git-overleaf--socketio-wait-event
+                                  client "joinProjectResponse")))
+              (funcall function client join-event))
+          (setq completed t))
+      (if (and session completed (not (git-overleaf--socketio-client-done client)))
+          (setcdr session (list client join-event))
+        (when session
+          (setcdr session nil))
+        (when client
+          (git-overleaf--socketio-close client))))))
 
 (defun git-overleaf--fetch-tree (project-id)
   "Return PROJECT-ID's root folder plist via websocket."
@@ -940,6 +1064,8 @@ the remote document id and Overleaf edit history are preserved."
       (git-overleaf--socketio-call
        project-id
        (lambda (client _join-event)
+         (when (equal project-id (car git-overleaf--socketio-session))
+           (setf (git-overleaf--socketio-client-events client) nil))
          (let* ((state (git-overleaf--remote-doc-state client doc-id))
                 (version (plist-get state :version))
                 (remote-text (plist-get state :text))
@@ -973,6 +1099,13 @@ the remote document id and Overleaf edit history are preserved."
            (git-overleaf--message
             "Updated Overleaf doc %s through text OT"
             doc-id)
+           (when (equal project-id (car git-overleaf--socketio-session))
+             ;; The write has been verified.  A failed leave only invalidates
+             ;; this connection, so the next document starts with a fresh one.
+             (condition-case nil
+                 (when (car (git-overleaf--socketio-emit client "leaveDoc" doc-id))
+                   (setf (git-overleaf--socketio-client-done client) t))
+               (error (setf (git-overleaf--socketio-client-done client) t))))
            t))))))
 
 (defun git-overleaf--update-doc-text

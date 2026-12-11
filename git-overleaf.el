@@ -326,8 +326,8 @@ assume the caller already checked authentication."
     (git-overleaf--set-repo-url repo)
     (unless skip-auth
       (git-overleaf--ensure-authenticated "fetching from Overleaf"))
-    (git-overleaf--with-downloaded-snapshot
-     (git-overleaf--project-id repo)
+    (git-overleaf--with-fetched-snapshot
+     repo
      (lambda (remote-root)
        (let ((commit
               (git-overleaf--record-remote-snapshot repo remote-root)))
@@ -539,19 +539,16 @@ useful for hooks such as `git-commit-post-finish-hook'."
 When FORCE is non-nil, replace divergent remote content.  When
 SKIP-AUTH is non-nil, assume the caller already checked authentication."
   (git-overleaf--with-repo-log-context repo
-	                                   (let ((project-id nil))
-	                                     (git-overleaf--set-repo-url repo)
-	                                     (git-overleaf--prepare-sync-metadata-repo repo)
-	                                     (git-overleaf--ensure-no-active-merge
-	                                      repo "pushing to Overleaf")
-	                                     (unless skip-auth
-		                                   (git-overleaf--ensure-authenticated "pushing to Overleaf"))
-	                                     (setq project-id (git-overleaf--project-id repo))
-	                                     (git-overleaf--with-remote-state
-	                                      project-id
-	                                      (lambda (remote-root remote-table)
-		                                    (git-overleaf--push-with-remote-state
-		                                     repo remote-root remote-table force))))))
+    (git-overleaf--set-repo-url repo)
+    (git-overleaf--prepare-sync-metadata-repo repo)
+    (git-overleaf--ensure-no-active-merge repo "pushing to Overleaf")
+    (unless skip-auth
+      (git-overleaf--ensure-authenticated "pushing to Overleaf"))
+    (git-overleaf--git-config-unset repo git-overleaf--history-cache-key)
+    (git-overleaf--with-remote-state
+     (git-overleaf--project-id repo)
+     (lambda (remote-root remote-table)
+       (git-overleaf--push-with-remote-state repo remote-root remote-table force)))))
 
 ;;;###autoload
 (defun git-overleaf-pull (&optional directory)
@@ -584,17 +581,15 @@ push with independent remote changes."
 When SKIP-AUTH is non-nil, assume the caller already checked
 authentication."
   (git-overleaf--with-repo-log-context repo
-	                                   (git-overleaf--set-repo-url repo)
-	                                   (git-overleaf--prepare-sync-metadata-repo repo)
-	                                   (git-overleaf--ensure-pull-startable repo)
-	                                   (unless skip-auth
-	                                     (git-overleaf--ensure-authenticated
-	                                      "pulling from Overleaf"))
-	                                   (git-overleaf--with-downloaded-snapshot
-	                                    (git-overleaf--project-id repo)
-	                                    (lambda (remote-root)
-	                                      (git-overleaf--pull-with-remote-state
-	                                       repo remote-root)))))
+    (git-overleaf--set-repo-url repo)
+    (git-overleaf--prepare-sync-metadata-repo repo)
+    (git-overleaf--ensure-pull-startable repo)
+    (unless skip-auth
+      (git-overleaf--ensure-authenticated "pulling from Overleaf"))
+    (git-overleaf--with-fetched-snapshot
+     repo
+     (lambda (remote-root)
+       (git-overleaf--pull-with-remote-state repo remote-root)))))
 
 
 

@@ -405,6 +405,65 @@
            (:doc "doc-id" :op [(:d "old" :p 0) (:i "new" :p 0)]
                  :v 7))))))))
 
+(ert-deftest git-overleaf-test-push-socket-reused-and-discarded-on-failed-update ()
+  (let ((opened nil)
+        (closed nil)
+        (calls nil)
+        (text "old")
+        (git-overleaf-log-echo nil))
+    (cl-letf (((symbol-function 'git-overleaf--socketio-connect)
+               (lambda (_project)
+                 (let ((client (make-git-overleaf--socketio-client)))
+                   (push client opened)
+                   client)))
+              ((symbol-function 'git-overleaf--socketio-close)
+               (lambda (client) (push client closed)))
+              ((symbol-function 'git-overleaf--socketio-wait-event)
+               (lambda (&rest _) 'join-event))
+              ((symbol-function 'git-overleaf--remote-doc-state)
+               (lambda (&rest _) (list :version 7 :text text)))
+              ((symbol-function 'git-overleaf--socketio-emit)
+               (lambda (client name doc &rest _)
+                 (push (list client name doc) calls)
+                 (when (equal name "applyOtUpdate") (setq text "new"))
+                 nil))
+              ((symbol-function 'git-overleaf--wait-doc-update-applied)
+               (lambda (_client doc)
+                 (when (equal doc "second") (error "Lost OT confirmation")))))
+      (should-error
+       (git-overleaf--with-socketio-session
+        "project"
+        (lambda ()
+          (git-overleaf--socketio-call "project" (lambda (_client _) nil))
+          (should (git-overleaf--update-doc-text-content "project" "first" "old" "new"))
+          (setq text "old")
+          (git-overleaf--update-doc-text-content "project" "second" "old" "new"))))
+      (should (= (length opened) 1))
+      (should (equal opened closed))
+      (should (cl-every (lambda (call) (eq (car call) (car opened))) calls))
+      (should (equal (mapcar #'cdr (reverse calls))
+                     '(("applyOtUpdate" "first") ("leaveDoc" "first")
+                       ("applyOtUpdate" "second")))))))
+
+(ert-deftest git-overleaf-test-push-socket-reconnects-after-close-between-documents ()
+  (let ((seen nil)
+        (closed nil))
+    (cl-letf (((symbol-function 'git-overleaf--socketio-connect)
+               (lambda (_project) (make-git-overleaf--socketio-client)))
+              ((symbol-function 'git-overleaf--socketio-close)
+               (lambda (client) (push client closed)))
+              ((symbol-function 'git-overleaf--socketio-wait-event)
+               (lambda (&rest _) 'join-event)))
+      (git-overleaf--with-socketio-session
+       "project"
+       (lambda ()
+         (dotimes (_ 2)
+           (git-overleaf--socketio-call
+            "project" (lambda (client _) (push client seen)))
+           (setf (git-overleaf--socketio-client-done (car seen)) t))))
+      (should-not (eq (car seen) (cadr seen)))
+      (should (equal seen closed)))))
+
 (ert-deftest git-overleaf-test-entity-table-helpers ()
   (let* ((root '(:name "rootFolder"
                  :_id "root"

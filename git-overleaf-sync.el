@@ -173,6 +173,106 @@ content."
   (git-overleaf--ensure-sync-metadata-ignored repo)
   (git-overleaf--ensure-sync-metadata-untracked repo))
 
+(defvar git-overleaf--downloaded-history-version nil
+  "History version reported by the current snapshot ZIP, if available.")
+
+(defvar git-overleaf--history-zip-size nil
+  "Size of the last full ZIP underlying the current History snapshot.")
+
+(defvar git-overleaf--incremental-tree nil
+  "Git tree reconstructed from pinned Overleaf History file changes.")
+
+(defvar git-overleaf--verified-remote-commit nil
+  "Remote commit whose ZIP version was confirmed by the current fetch or pull.")
+
+(defconst git-overleaf--history-cache-key "git-overleaf.historySnapshot"
+  "Local Git config key for a snapshot and its authoritative ZIP version.")
+
+(defun git-overleaf--history-local-state (repo)
+  "Read REPO's cache and commit refs in two Git calls, or return nil."
+  (let* ((output (git-overleaf--git-output-noerror
+                  repo "config" "--local" "--null" "--get-regexp"
+                  "^git-overleaf\\.(historysnapshot|pendingaction|baseref|remoteref|projectid|url)$"))
+         (settings nil))
+    (dolist (entry (split-string (or output "") "\0" t))
+      (when-let* ((separator (string-search "\n" entry)))
+        (setf (alist-get (substring entry 0 separator) settings nil nil #'equal)
+              (substring entry (1+ separator)))))
+    (when-let* ((cache (alist-get (downcase git-overleaf--history-cache-key)
+                                 settings nil nil #'equal))
+                ((not (assoc "git-overleaf.pendingaction" settings)))
+                (base (or (alist-get "git-overleaf.baseref" settings nil nil #'equal)
+                          git-overleaf-base-ref))
+                (remote (or (alist-get "git-overleaf.remoteref" settings nil nil #'equal)
+                            git-overleaf-remote-ref)))
+      (let ((commits nil))
+        (dolist (line (split-string
+                       (git-overleaf--git-output
+                        repo "for-each-ref" "--format=%(refname) %(objectname) %(objecttype)"
+                        "--" base remote)
+                       "\n" t))
+          (pcase (split-string line)
+            (`(,ref ,oid "commit") (push (cons ref oid) commits))))
+        (when-let* ((base-commit (cdr (assoc base commits)))
+                    (remote-commit (cdr (assoc remote commits))))
+          (list :snapshot cache :base-ref base :remote-ref remote
+                :project (alist-get "git-overleaf.projectid" settings nil nil #'equal)
+                :url (alist-get "git-overleaf.url" settings nil nil #'equal)
+                :base base-commit :remote remote-commit))))))
+
+(defun git-overleaf--history-observation (repo project-id)
+  "Check PROJECT-ID's History version against REPO's valid snapshot cache."
+  (condition-case nil
+      (when-let* ((state (git-overleaf--history-local-state repo))
+                  (cache (json-parse-string (plist-get state :snapshot)
+                                            :object-type 'plist :null-object nil))
+                  (commit (plist-get cache :commit))
+                  (version (plist-get cache :version))
+                  (base (plist-get state :base)))
+        (when (and (natnump version)
+                   (git-overleaf--git-object-id-p commit)
+                   (equal (plist-get cache :project) project-id)
+                   (equal (plist-get state :project) project-id)
+                   (equal (plist-get cache :url) (git-overleaf--url))
+                   (equal (plist-get cache :metadataPath)
+                          (git-overleaf--sync-metadata-relative-path))
+                   (equal commit (plist-get state :remote))
+                   (or (equal base commit) (equal base (plist-get cache :base))))
+          (let ((latest (git-overleaf--latest-history-version project-id)))
+            (when (and (natnump latest) (>= latest version)
+                       (equal state (git-overleaf--history-local-state repo)))
+              (list :cache cache :state state :latest latest)))))
+    (error nil)))
+
+(defun git-overleaf--with-fetched-snapshot (repo function)
+  "Call FUNCTION with a fresh snapshot root or a verified cached commit for REPO."
+  (let* ((project-id (git-overleaf--project-id repo))
+         (observation (when git-overleaf-use-history-cache
+                        (git-overleaf--history-observation repo project-id)))
+         (cache (plist-get observation :cache))
+         (latest (plist-get observation :latest))
+         (git-overleaf--verified-remote-commit
+          (when (and observation (= latest (plist-get cache :version)))
+            (plist-get cache :commit)))
+         (git-overleaf--capture-history-version git-overleaf-use-history-cache)
+         (delta (when (and observation (not git-overleaf--verified-remote-commit)
+                           git-overleaf-use-incremental-fetch
+                           (natnump (plist-get cache :zipBytes))
+                           (>= (plist-get cache :zipBytes) (* 4 1024 1024)))
+                  (git-overleaf--try-incremental-tree repo project-id observation))))
+    (cond
+     (git-overleaf--verified-remote-commit
+      (git-overleaf--message "Overleaf History version unchanged; reusing the downloaded snapshot")
+      (funcall function nil))
+     (delta
+      (git-overleaf--message "Fetched changed Overleaf files at History version %d" latest)
+      (let ((git-overleaf--incremental-tree (plist-get delta :tree))
+            (git-overleaf--remote-sync-metadata (plist-get delta :metadata))
+            (git-overleaf--downloaded-history-version latest)
+            (git-overleaf--history-zip-size (plist-get cache :zipBytes)))
+        (funcall function nil)))
+     (t (git-overleaf--with-downloaded-snapshot project-id function)))))
+
 (defun git-overleaf--with-downloaded-snapshot (project-id function)
   "Download PROJECT-ID, call FUNCTION with the snapshot root, then clean up."
   (git-overleaf-log-with-context
@@ -184,7 +284,10 @@ content."
           (progn
             (setq snapshot (git-overleaf--download-snapshot project-id))
             (let ((git-overleaf--remote-sync-metadata nil)
-                  (git-overleaf--remote-sync-metadata-text nil))
+                  (git-overleaf--remote-sync-metadata-text nil)
+                  (git-overleaf--history-zip-size (git-overleaf--snapshot-download-size snapshot))
+                  (git-overleaf--downloaded-history-version
+                   (git-overleaf--snapshot-history-version snapshot)))
               (setq git-overleaf--remote-sync-metadata
                     (git-overleaf--extract-remote-sync-metadata
                      (git-overleaf--snapshot-root snapshot)))
@@ -199,9 +302,12 @@ content."
   (git-overleaf--with-downloaded-snapshot
    project-id
    (lambda (remote-root)
-     (funcall function
-              remote-root
-              (git-overleaf--fetch-remote-table project-id)))))
+     (git-overleaf--with-socketio-session
+      project-id
+      (lambda ()
+        (funcall function
+                 remote-root
+                 (git-overleaf--fetch-remote-table project-id)))))))
 ;;;; Local snapshot helpers
 
 (defun git-overleaf--scan-local-tree (root)
@@ -231,6 +337,181 @@ index file on first use."
     (delete-file path)
     path))
 
+(defun git-overleaf--incremental-file-plan (previous listing)
+  "Validate LISTING against PREVIOUS Git paths and return a file update plan."
+  (let ((seen (make-hash-table :test #'equal))
+        (target (make-hash-table :test #'equal))
+        (remove nil)
+        (write nil)
+        (binary nil)
+        (metadata nil))
+    (seq-doseq (entry listing)
+      (let* ((path (plist-get entry :pathname))
+             (op (plist-get entry :operation))
+             (parts (and (stringp path) (split-string path "/")))
+             (old (and (stringp path) (gethash path previous))))
+        (unless (and parts (not (string-match-p "[\\\\:\0\r\n]" path))
+                     (not (seq-some
+                           (lambda (part)
+                             (member (downcase part)
+                                     '("" "." ".." ".git" ".gitignore" ".gitattributes" ".gitmodules")))
+                           parts))
+                     (not (gethash path seen))
+                     (or (not old) (string-prefix-p "100644 blob " old)))
+          (error "Unsupported History path or mode"))
+        (puthash path t seen)
+        (cond
+         ((git-overleaf--sync-metadata-path-p path)
+          (unless (or (null op) (member op '("added" "edited" "removed")))
+            (error "Unsupported History metadata operation"))
+          (unless (equal op "removed")
+            (setq metadata path)))
+         ((equal op "removed")
+          (unless old (error "Unknown removed History path"))
+          (push path remove))
+         ((member op '("edited" "added"))
+          (unless (if (equal op "edited") old
+                    (or (eq (plist-get entry :editable) :false)
+                        (and (not old) (eq (plist-get entry :editable) t))))
+            (error "Unsupported History file change"))
+          (when (eq (plist-get entry :editable) :false)
+            (push path binary))
+          (push path write)
+          (puthash path t target))
+         ((and (null op) old (plist-member entry :editable))
+          (puthash path old target))
+         (t (error "Unsupported History tree operation")))))
+    (maphash (lambda (path _)
+               (unless (gethash path seen)
+                 (error "Incomplete History file listing")))
+             previous)
+    ;; The complete ZIP path can strip a sole enclosing directory.
+    (let ((roots (delete-dups
+                  (mapcar (lambda (path) (car (split-string path "/")))
+                          (append (hash-table-keys target) (when metadata (list metadata)))))))
+      (unless (or (cdr roots) (and (car roots) (gethash (car roots) target)))
+        (error "Ambiguous History ZIP root")))
+    (unless (<= (+ (length write) (if metadata 1 0)) 4)
+      (error "Too many History file downloads"))
+    (list :target target :remove remove :write write :binary binary :metadata metadata)))
+
+(defun git-overleaf--history-binary-descriptors (project-id version paths)
+  "Resolve PATHS to binary descriptors in PROJECT-ID's History VERSION."
+  (let* ((chunk (plist-get (git-overleaf--history-json project-id "latest/history") :chunk))
+         (start (plist-get chunk :startVersion))
+         (changes (plist-get (plist-get chunk :history) :changes)))
+    (unless (and (natnump start) (vectorp changes)
+                 (= (+ start (length changes)) version))
+      (error "Overleaf History chunk does not end at the requested version"))
+    (mapcar
+     (lambda (path)
+       ;; Only a direct binary add (including a replacement's final add)
+       ;; establishes the file.  A later move, removal or edit is ambiguous.
+       (let ((operation
+              (cl-loop for i downfrom (1- (length changes)) to 0
+                       for operations = (plist-get (aref changes i) :operations)
+                       for match = (progn
+                                     (unless (vectorp operations)
+                                       (error "Malformed Overleaf History operations"))
+                                     (cl-find-if
+                                      (lambda (op)
+                                        (let ((from (plist-get op :pathname))
+                                              (to (plist-get op :newPathname)))
+                                          (unless (and (stringp from) (not (string-empty-p from))
+                                                       (or (not (plist-member op :newPathname))
+                                                           (stringp to)))
+                                            (error "Malformed Overleaf History path"))
+                                          (or (equal path from)
+                                              (string-prefix-p (concat from "/") path)
+                                              (and (stringp to)
+                                                   (or (equal path to)
+                                                       (string-prefix-p (concat to "/") path))))))
+                                      operations :from-end t))
+                       when match return match)))
+         (unless (and (equal path (plist-get operation :pathname))
+                      (not (plist-member operation :newPathname))
+                      (not (plist-member operation :textOperation))
+                      (plist-get operation :file))
+           (error "No direct binary add in the pinned History chunk"))
+         (cons path (plist-get operation :file))))
+     paths)))
+
+(defun git-overleaf--write-history-files (repo project-id version plan root)
+  "Write the versions of changed files in PLAN for PROJECT-ID into ROOT."
+  (let ((binary (plist-get plan :binary)))
+    (when (and binary (not git-overleaf-use-binary-incremental-fetch))
+      (error "Binary History downloads are disabled"))
+    (dolist (path (plist-get plan :write))
+      (unless (member path binary)
+        (let ((content (git-overleaf--history-text-at-version
+                        project-id path version git-overleaf-use-binary-incremental-fetch)))
+          (if (eq content :binary)
+              (push path binary)
+            (let ((file (expand-file-name (concat "./" path) root))
+                  (coding-system-for-write 'utf-8-unix))
+              (make-directory (file-name-directory file) t)
+              (write-region content nil file nil 'silent))))))
+    (when binary
+      (unless (equal "sha1" (git-overleaf--git-output repo "rev-parse" "--show-object-format"))
+        (error "Binary History verification requires a SHA-1 Git repository"))
+      (dolist (entry (git-overleaf--history-binary-descriptors project-id version binary))
+        (let ((file (expand-file-name (concat "./" (car entry)) root)))
+          (make-directory (file-name-directory file) t)
+          (git-overleaf--download-history-blob repo project-id (cdr entry) file))))))
+
+(defun git-overleaf--try-incremental-tree (repo project-id observation)
+  "Reconstruct PROJECT-ID's tree in REPO from an eligible OBSERVATION."
+  (condition-case nil
+      (let* ((cache (plist-get observation :cache))
+             (commit (plist-get cache :commit))
+             (version (plist-get observation :latest))
+             (listing (git-overleaf--history-file-tree project-id (plist-get cache :version) version))
+             (plan (git-overleaf--incremental-file-plan
+                    (git-overleaf--tree-entry-map repo commit) listing))
+             (index (git-overleaf--make-temp-index-path))
+             (env (list (concat "GIT_INDEX_FILE=" index)))
+             (root nil))
+        (unwind-protect
+            (progn
+              (setq root (make-temp-file "git-overleaf-history." t))
+              (git-overleaf--git-run repo (list "read-tree" commit) env)
+              (when-let* ((paths (plist-get plan :remove)))
+                (git-overleaf--git-run
+                 repo (append '("update-index" "--force-remove" "--") paths) env))
+              (when-let* ((paths (plist-get plan :write)))
+                (git-overleaf--write-history-files repo project-id version plan root)
+                (git-overleaf--git-run
+                 repo (append (list "--literal-pathspecs" "--git-dir"
+                                    (expand-file-name ".git" repo) "--work-tree" root
+                                    "add" "--")
+                              paths)
+                 env))
+              (let* ((tree (git-overleaf--command-result-output
+                            (git-overleaf--git-run repo '("write-tree") env)))
+                     (actual (git-overleaf--tree-entry-map repo tree))
+                     (target (plist-get plan :target))
+                     (metadata
+                      (when-let* ((path (plist-get plan :metadata)))
+                        (let ((text (git-overleaf--history-text-at-version project-id path version)))
+                          (ignore-errors (json-parse-string text :object-type 'plist))))))
+                (unless (= (hash-table-count actual) (hash-table-count target))
+                  (error "Unexpected reconstructed History tree"))
+                (maphash
+                 (lambda (path expected)
+                   (let ((entry (gethash path actual)))
+                     (unless (if (eq expected t)
+                                 (and entry (string-prefix-p "100644 blob " entry))
+                               (equal entry expected))
+                       (error "Mismatched reconstructed History path"))))
+                 target)
+                (when (and (equal version (git-overleaf--latest-history-version project-id))
+                           (equal (plist-get observation :state)
+                                  (git-overleaf--history-local-state repo)))
+                  (list :tree tree :metadata metadata))))
+          (ignore-errors (delete-file index))
+          (when root (ignore-errors (delete-directory root t)))))
+    (error nil)))
+
 (defun git-overleaf--materialize-commit (repo revision)
   "Write REVISION from REPO to a temporary directory and return it."
   (let* ((temp-dir (make-temp-file "overleaf-materialized." t))
@@ -250,12 +531,10 @@ index file on first use."
           temp-dir)
       (ignore-errors (delete-file index-file)))))
 
-(defun git-overleaf--commit-directory (repo directory parent message)
-  "Create a Git commit in REPO from DIRECTORY with PARENT and MESSAGE.
-Return the created commit id."
+(defun git-overleaf--directory-tree (repo directory)
+  "Write DIRECTORY as a Git tree in REPO using a temporary index."
   (let* ((index-file (git-overleaf--make-temp-index-path))
-         (env (list (concat "GIT_INDEX_FILE=" index-file)))
-         (tree nil))
+         (env (list (concat "GIT_INDEX_FILE=" index-file))))
     (unwind-protect
         (progn
           (git-overleaf--git-run
@@ -265,19 +544,23 @@ Return the created commit id."
             "--work-tree" directory
             "add" "--all" ".")
            env)
-          (setq tree
-                (git-overleaf--command-result-output
-                 (git-overleaf--git-run repo (list "write-tree") env)))
           (git-overleaf--command-result-output
-           (git-overleaf--git-run
-            repo
-            (append
-             (git-overleaf--git-identity-args repo)
-             (list "commit-tree" tree)
-             (when parent (list "-p" parent))
-             (list "-m" message))
-            env)))
+           (git-overleaf--git-run repo '("write-tree") env)))
       (ignore-errors (delete-file index-file)))))
+
+(defun git-overleaf--commit-tree (repo tree parent message)
+  "Commit TREE in REPO with optional PARENT and MESSAGE."
+  (apply #'git-overleaf--git-output
+         repo
+         (append (git-overleaf--git-identity-args repo)
+                 (list "commit-tree" tree)
+                 (when parent (list "-p" parent))
+                 (list "-m" message))))
+
+(defun git-overleaf--commit-directory (repo directory parent message)
+  "Create a Git commit in REPO from DIRECTORY with PARENT and MESSAGE."
+  (git-overleaf--commit-tree
+   repo (git-overleaf--directory-tree repo directory) parent message))
 
 (defun git-overleaf--git-identity-args (repo)
   "Return fallback Git identity args for REPO when necessary."
@@ -623,27 +906,58 @@ REMOTE-TABLE is the current Overleaf entity table."
 
 (defun git-overleaf--record-remote-snapshot
     (repo remote-root &optional parent)
+  "Record and return REPO's remote commit from REMOTE-ROOT or a verified cache."
+  (prog1
+      (if (and (not parent) git-overleaf--verified-remote-commit)
+          git-overleaf--verified-remote-commit
+        (git-overleaf--record-downloaded-snapshot repo remote-root parent))
+    (git-overleaf--record-remote-fetch-time repo)))
+
+(defun git-overleaf--record-downloaded-snapshot
+    (repo remote-root &optional parent)
   "Create and record a Git commit in REPO representing REMOTE-ROOT.
 When PARENT is non-nil, make the snapshot its child and do not replace
-it with a commit named by remote sync metadata."
-  (let* ((snapshot-commit
-          (git-overleaf--commit-directory
-           repo
-           remote-root
-           (or parent
-               (git-overleaf--rev-parse-noerror
-                repo
-                (git-overleaf--base-ref repo)))
-           (format "overleaf: remote snapshot %s"
-                   (format-time-string "%Y-%m-%d %H:%M:%S"))))
-         (snapshot-tree (git-overleaf--tree-id repo snapshot-commit))
+it with a commit named by remote sync metadata.  Otherwise, reuse the
+cached remote commit when its tree and relationship to the base match."
+  (let* ((tree (or git-overleaf--incremental-tree
+                   (git-overleaf--directory-tree repo remote-root)))
+         (base (or parent
+                   (git-overleaf--rev-parse-noerror repo (git-overleaf--base-ref repo))))
+         (remote-ref (git-overleaf--remote-ref repo))
+         (cached (unless parent
+                   (split-string
+                    (or (git-overleaf--git-output-noerror
+                         repo "log" "-1" "--format=%H %T %P" remote-ref "--")
+                        ""))))
+         (cached-commit (car cached))
          (remote-commit
-          (or (and (not parent)
-                   (git-overleaf--remote-sync-metadata-commit
-                    repo snapshot-tree))
-              snapshot-commit)))
-    (git-overleaf--set-remote-ref repo remote-commit)
-    (git-overleaf--record-remote-fetch-time repo)
+          (or (and (not parent) (git-overleaf--remote-sync-metadata-commit repo tree))
+              (and (equal tree (cadr cached))
+                   (or (equal cached-commit base)
+                       (equal (cddr cached) (when base (list base))))
+                   cached-commit)
+              (git-overleaf--commit-tree
+               repo tree base
+               (format "overleaf: remote snapshot %s"
+                       (format-time-string "%Y-%m-%d %H:%M:%S"))))))
+    ;; Refresh the observed ref even when its value was already correct.
+    (git-overleaf--git-output repo "update-ref" remote-ref remote-commit)
+    (when git-overleaf--capture-history-version
+      (condition-case nil
+          (if (and (not parent) (natnump git-overleaf--downloaded-history-version))
+              (git-overleaf--git-config-set
+               repo git-overleaf--history-cache-key
+               (json-serialize
+                (list :project (git-overleaf--project-id repo)
+                      :url (git-overleaf--url)
+                      :version git-overleaf--downloaded-history-version
+                      :zipBytes git-overleaf--history-zip-size
+                      :commit remote-commit
+                      :base base
+                      :metadataPath (git-overleaf--sync-metadata-relative-path))
+                :null-object nil))
+            (git-overleaf--git-config-unset repo git-overleaf--history-cache-key))
+        (error (git-overleaf--git-config-unset repo git-overleaf--history-cache-key))))
     remote-commit))
 
 (defun git-overleaf--initialize-base-ref (repo project remote-root)
@@ -800,10 +1114,9 @@ When REMOTE-PARENT is non-nil, parent the new snapshot from it."
         (output (git-overleaf--git-output
                  repo "ls-tree" "-r" "-z" "--full-tree" revision)))
     (dolist (record (split-string output "\0" t))
-      (when (string-match
-             "\\`\\([^ ]+ [^ ]+ [^\t]+\\)\t\\(.*\\)\\'"
-             record)
-        (puthash (match-string 2 record) (match-string 1 record) table)))
+      (when-let* ((separator (string-search "\t" record)))
+        (puthash (substring record (1+ separator))
+                 (substring record 0 separator) table)))
     table))
 
 (defun git-overleaf--partial-push-compatible-p

@@ -160,6 +160,24 @@ update does not produce the expected result."
   :type 'integer
   :group 'git-overleaf)
 
+(defcustom git-overleaf-use-history-cache t
+  "Whether fetch and pull can reuse a ZIP snapshot by Overleaf History version."
+  :type 'boolean
+  :group 'git-overleaf)
+
+(defcustom git-overleaf-use-incremental-fetch t
+  "Whether fetch and pull can download small sets of changed History files.
+This requires `git-overleaf-use-history-cache' and a versioned ZIP baseline."
+  :type 'boolean
+  :group 'git-overleaf)
+
+(defcustom git-overleaf-use-binary-incremental-fetch nil
+  "Whether incremental fetch and pull may download verified binary blobs.
+This can reduce transfer size.  On some connections the blob endpoint
+takes longer than downloading a complete ZIP."
+  :type 'boolean
+  :group 'git-overleaf)
+
 (defcustom git-overleaf-enable-async nil
   "Whether Overleaf commands may run long operations in the background.
 
@@ -221,7 +239,9 @@ this variable directly only when you want custom persistence logic.")
 (cl-defstruct git-overleaf--snapshot
   "A downloaded Overleaf project snapshot."
   temp-dir
-  root)
+  root
+  history-version
+  download-size)
 
 (cl-defstruct git-overleaf--repo-status
   "Parsed `git status --porcelain' state."
@@ -1293,19 +1313,33 @@ Signal an error on detached HEAD."
 
 (defun git-overleaf--files-equal-p (left right)
   "Return non-nil if LEFT and RIGHT have byte-identical contents."
-  (and (file-exists-p left)
-       (file-exists-p right)
-       (= (file-attribute-size (file-attributes left))
-          (file-attribute-size (file-attributes right)))
-       (let ((result
-              (git-overleaf--run
-               "cmp"
-               (list "--silent" left right)
-               nil
-               nil
-               t)))
-         (and (integerp (git-overleaf--command-result-status result))
-              (zerop (git-overleaf--command-result-status result))))))
+  (when-let* ((left-attributes (file-attributes left))
+              (right-attributes (file-attributes right))
+              (size (file-attribute-size left-attributes)))
+    (when (= size (file-attribute-size right-attributes))
+      (if (and (<= size (* 512 1024))
+               (not (file-attribute-type left-attributes))
+               (not (file-attribute-type right-attributes))
+               (file-regular-p left) (file-regular-p right))
+          ;; Avoid a subprocess per unchanged small file.  Keep large-file
+          ;; comparisons streaming through cmp.
+          (condition-case nil
+              (with-temp-buffer
+                (set-buffer-multibyte nil)
+                (insert-file-contents-literally left)
+                (let ((first (current-buffer)))
+                  (with-temp-buffer
+                    (set-buffer-multibyte nil)
+                    (insert-file-contents-literally right)
+                    (let ((case-fold-search nil))
+                      (zerop (compare-buffer-substrings first nil nil
+                                                        nil nil nil))))))
+            (file-error nil))
+        (let ((status
+               (git-overleaf--command-result-status
+                (git-overleaf--run "cmp" (list "--silent" left right)
+                                   nil nil t))))
+          (and (integerp status) (zerop status)))))))
 
 ;;;; Git metadata
 
@@ -1512,9 +1546,13 @@ Return its name, or nil when the default name belongs to a real remote."
 (defmacro git-overleaf--with-repo-log-context (repo &rest body)
   "Run BODY with REPO metadata as the Overleaf log context."
   (declare (indent 1) (debug (form body)))
-  `(git-overleaf-log-with-context
-       (git-overleaf--log-context-for-repo ,repo)
-     ,@body))
+  `(let ((git-overleaf-log-context-function
+          (unless (eq git-overleaf-log-context-function
+                      'git-overleaf--log-default-context)
+            git-overleaf-log-context-function)))
+     (git-overleaf-log-with-context
+         (git-overleaf--log-context-for-repo ,repo)
+       ,@body)))
 
 (defun git-overleaf--clear-pending-state (repo)
   "Remove pending synchronization metadata from REPO."

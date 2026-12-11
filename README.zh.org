@@ -402,6 +402,14 @@ git-overleaf。逻辑 remote 是可选的：所有 git-overleaf 命令以及显�
 最近一次成功观察到的远端快照保存在 ~refs/git-overleaf/remote~，与记录同步
 基线的 ~refs/git-overleaf/base~ 相互独立。=origin= 等普通 remote 不受影响。
 
+fetch 和 pull 在确认 Overleaf History 版本相同后，可以直接复用已下载的
+Git 快照。大型项目只有少量文件改变时，也可以从固定的 History 版本下载
+改动的文本，并复用其他 Git 对象。将 ~git-overleaf-use-binary-incremental-fetch~
+设为非 nil 后也可增量下载可校验的二进制文件。遇到无法确认的变化或 History
+不可用时，会下载完整项目 ZIP。将 ~git-overleaf-use-incremental-fetch~ 设为
+nil 可关闭文件级下载。将 ~git-overleaf-use-history-cache~ 设为 nil 可始终下载 ZIP。一次 push
+内的文本更新共用项目 WebSocket。参见[[file:docs/performance.md][同步性能记录]]。
+
 当 ~git-overleaf-sync-metadata-enabled~ 为非 nil 时，成功的 push 操作
 会在 Overleaf 项目根目录维护 ~.git-overleaf-sync.json~。该文件记录本
 包上次上传的本地 Git commit 和 tree。下载快照后，它会在 Git 比较前被移

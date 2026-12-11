@@ -455,6 +455,18 @@ The latest successfully observed snapshot is stored in
 ~refs/git-overleaf/remote~, independently of the synchronized base in
 ~refs/git-overleaf/base~.  Normal remotes such as =origin= are unchanged.
 
+Fetch and pull can reuse a downloaded Git snapshot when its Overleaf
+History version still matches. For a small set of changes in a large
+project, they can fetch individual text files from a fixed History version
+and reuse the other Git objects. Set ~git-overleaf-use-binary-incremental-fetch~
+to non-nil to also fetch verified binary blobs. The project ZIP is the
+fallback for unrecognized changes or unavailable History. Set
+~git-overleaf-use-incremental-fetch~ to nil to disable file-level
+downloads, or ~git-overleaf-use-history-cache~ to nil to always download
+the ZIP. Push shares the project WebSocket
+across text updates within the command. See the
+[[file:docs/performance.md][synchronization performance notes]].
+
 Successful push operations maintain a root-level
 ~.git-overleaf-sync.json~ file on the Overleaf project when
 ~git-overleaf-sync-metadata-enabled~ is non-nil.  The file records the
